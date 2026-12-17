@@ -25,7 +25,7 @@ export function readDemoVisits(docs: Array<{id:string; data():Record<string,any>
     if (typeof a.symptomsCsv === "string" && a.symptomsCsv) observations.push("Symptoms: " + a.symptomsCsv);
     if (typeof a.primarySpecialty === "string" && a.primarySpecialty) observations.push("Specialty: " + a.primarySpecialty);
     return [{ ...visit, worker: linkedPatient.worker, seen:data.seen===true, reviewed:data.reviewed===true,
-      risk, observations, time:new Date(visit.date).toLocaleString("en-IN", {
+      risk, observations, measurements: Object.fromEntries(Object.entries({ HR:a.heartRateBpm, SpO2:a.spo2Percent, Temp:a.tempCelsius, RR:a.respRatePerMin, Sugar:a.bloodSugar, FHR:a.fetalHeartRate, Hb:a.hemoglobin }).filter(([, value]) => Number.isFinite(value))), time:new Date(visit.date).toLocaleString("en-IN", {
         dateStyle:"medium", timeStyle:"short", timeZone:"Asia/Kolkata"
       }) }];
   }).sort((a,b) => b.date.localeCompare(a.date) || a.id.localeCompare(b.id));

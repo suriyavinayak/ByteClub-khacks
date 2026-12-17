@@ -76,11 +76,12 @@ function VitalBadge({
 interface OfflineVitalsPanelProps {
   patientId: string;
   patientName: string;
+  onChange?: (record:DeviceReading, remove:boolean) => Promise<void>;
 }
 
 export default function OfflineVitalsPanel({
   patientId,
-  patientName,
+  patientName, onChange,
 }: OfflineVitalsPanelProps) {
   const {
     offlineEnabled,
@@ -108,8 +109,11 @@ export default function OfflineVitalsPanel({
     setSyncing(true);
     await new Promise((r) => setTimeout(r, 600)); // brief UI feedback
     const record = assignToPatient(patientId);
-    setSyncing(false);
-    setJustSynced(record);
+    try {
+      if (record && onChange) await onChange(record, false);
+      setJustSynced(record);
+    } catch { window.alert("Device entry remains local. Retry from the readings list."); }
+    finally { setSyncing(false); }
     setTimeout(() => setJustSynced(null), 4000);
   };
 
@@ -383,8 +387,12 @@ export default function OfflineVitalsPanel({
                 <span className="text-[11.5px] font-mono text-slate-500">
                   {new Date(rec.syncedAt).toLocaleString("en-IN")}
                 </span>
+                {onChange && <button onClick={() => onChange(rec,false).catch(() => window.alert("Sync failed"))}>Retry sync</button>}
                 <button
-                  onClick={() => removeSynced(rec.id)}
+                  onClick={async () => {
+                    try { await onChange?.(rec,true); removeSynced(rec.id); }
+                    catch { window.alert("Removal failed. The reading is still listed."); }
+                  }}
                   className="p-1.5 rounded-lg text-slate-300 hover:text-red-500 hover:bg-red-50 transition-colors cursor-pointer"
                   title="Remove reading"
                 >

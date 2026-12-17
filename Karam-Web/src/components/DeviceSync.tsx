@@ -1,4 +1,6 @@
-﻿import { deviceError } from "../services/deviceError";
+﻿import {clinicPath, readEvents, type ClinicEvent} from "../services/clinicChart";
+import { prescriptionPath, readPrescriptions, type DemoPrescription } from "../services/demoPrescriptions";
+import { deviceError } from "../services/deviceError";
 import { useEffect, useState } from "react";
 import { getAuth, signInAnonymously } from "firebase/auth";
 import { collection, doc, onSnapshot, updateDoc } from "firebase/firestore";
@@ -19,24 +21,43 @@ export function useVisitSync(listen = true, enabled = true) {
   const [attempt, retry] = useState(0);
   const [uid, setUid] = useState("");
   const [status, setStatus] = useState("Connecting…");
+  const [prescriptions, setPrescriptions] = useState<DemoPrescription[]>([]);
+  const [prescriptionError, setPrescriptionError] = useState("");
+  const [events, setEvents] = useState<Record<string, ClinicEvent>>({});
+  const [clinicStatus, setClinicStatus] = useState("Connecting");
+  const [rxStatus, setRxStatus] = useState("Connecting");
   const [visits, setVisits] = useState<DemoVisit[]>([]);
   useEffect(() => {
-    if (!enabled) { setVisits([]); setUid(""); setStatus("Connecting…"); return; }
+    if (!enabled) { setEvents({}); setPrescriptions([]); setVisits([]); setUid(""); setStatus("Connecting…"); return; }
     let active = true;
     let stop = () => {};
+    let stopClinic = () => {};
+    setClinicStatus("Connecting");
+    setRxStatus("Connecting");
+    let stopPrescriptions = () => {};
+    setPrescriptions([]);
+    setPrescriptionError("");
     setStatus("Connecting…");
     connect().then(id => {
       if (!active) return;
       setUid(id);
       if (!listen) { setStatus(""); return; }
+      stopClinic = onSnapshot(collection(db, ...clinicPath), {includeMetadataChanges:true}, snapshot => {
+        setClinicStatus(snapshot.metadata.fromCache ? "Waiting" : snapshot.metadata.hasPendingWrites ? "Saving" : "Live");
+        if (!snapshot.metadata.fromCache) setEvents(readEvents(snapshot.docs));
+      }, error => setClinicStatus(error.code));
+      stopPrescriptions = onSnapshot(collection(db, ...prescriptionPath), {includeMetadataChanges:true}, snapshot => {
+        setRxStatus(snapshot.metadata.fromCache ? "Waiting" : snapshot.metadata.hasPendingWrites ? "Saving" : "Live");
+        if (!snapshot.metadata.fromCache) setPrescriptions(readPrescriptions(snapshot.docs));
+      }, error => { setRxStatus(error.code); setPrescriptionError("Prescription sync unavailable: " + error.code); });
       stop = onSnapshot(collection(db,"demo_visits"), {includeMetadataChanges:true}, snap => {
         setStatus(snap.metadata.fromCache ? "Waiting for server" : snap.metadata.hasPendingWrites ? "Saving…" : "Live");
         setVisits(readDemoVisits(snap.docs));
       }, error => { setVisits([]); setStatus("Check dashboard pairing · " + error.code); });
     }).catch(error => { if (active) setStatus(deviceError(error)); });
-    return () => { active = false; stop(); };
+    return () => { active = false; stop(); stopPrescriptions(); stopClinic(); };
   }, [listen, attempt, enabled]);
-  return { uid, status, visits, retry:()=>retry(n=>n+1) };
+  return { uid, status, visits, events, clinicStatus, rxStatus, prescriptions, prescriptionError, retry:()=>retry(n=>n+1) };
 }
 
 const bandColors = {
@@ -79,7 +100,8 @@ export function VisitList({visits}: {visits:DemoVisit[]}) {
 export function SyncState({sync}:{sync:ReturnType<typeof useVisitSync>}) {
   return <div className="flex flex-wrap gap-2 items-center text-xs text-slate-600" role="status">
     <span className={sync.status==="Live" ? "text-emerald-700" : ""}>{sync.status}</span>
-    {sync.status && sync.status !== "Live" && sync.status !== "Saving…" && <button type="button" className="underline" onClick={sync.retry}>Retry</button>}
+    <span>Clinic: {sync.clinicStatus} · Medicines: {sync.rxStatus}</span>
+    {[sync.status, sync.clinicStatus, sync.rxStatus].some(value => value !== "Live") && <button type="button" className="underline" onClick={sync.retry}>Retry</button>}
     {sync.uid && sync.status !== "Live" && <span className="select-text break-all">Dashboard device ID · {sync.uid}</span>}
   </div>;
 }
@@ -89,7 +111,7 @@ export function DeviceSync() {
   return <div className="rounded-xl border border-slate-200 bg-white p-3"><SyncState sync={sync}/></div>;
 }
 
-export function DashboardVisits({sync}:{sync:ReturnType<typeof useVisitSync>}) {
+export function DashboardVisits({sync}: {sync: ReturnType<typeof useVisitSync>}) {
   return <section className="rounded-xl border border-slate-200 bg-white px-5 py-3">
     <div className="flex flex-wrap justify-between gap-2">
       <strong>{linkedPatient.name} · PAT-101 · {sync.visits.length} field visits</strong>

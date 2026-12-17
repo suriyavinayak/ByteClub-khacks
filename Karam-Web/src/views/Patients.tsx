@@ -1,3 +1,8 @@
+import {buildFHIRBundle, mergeTimeline, clinicPath, clinicChart, type ClinicEvent} from "../services/clinicChart";
+import { doc as firestoreDoc, deleteDoc, setDoc, runTransaction } from "firebase/firestore";
+import { db } from "../services/firebase";
+import { prescriptionPath } from "../services/demoPrescriptions";
+import { VitalTrends } from "../components/VitalTrends";
 import { linkedPatient, type DemoVisit } from "../services/demoVisits";
 import { SyncState, type useVisitSync, VisitList } from "../components/DeviceSync";
 
@@ -80,7 +85,7 @@ type SyncStatus = "synced" | "pending" | "offline";
 type ReferralStatus = "dispatched" | "in_transit" | "reached" | "seen" | "outcome";
 type Cohort = "ANC" | "TB" | "CHRONIC" | "CHILD" | "GENERAL";
 
-interface VitalReading {
+export interface VitalReading {
   type: "HR" | "SpO2" | "BP" | "Temp" | "RR" | "Weight";
   value: string;
   unit: string;
@@ -101,9 +106,10 @@ interface ReferralInfo {
   counterReferralNotes?: string;
 }
 
-interface TimelineEntry {
+export interface TimelineEntry {
   fieldVisitId?: string;
   clinicalVisit?: boolean;
+  deviceId?: string;
   date: string;
   type: "visit" | "triage" | "referral" | "followup" | "sos" | "sync";
   summary: string;
@@ -135,7 +141,7 @@ interface LabReportItem {
   date: string;
 }
 
-interface Patient {
+export interface Patient {
   id: string;
   hasCloudRecord?: boolean;
   abhaId?: string;
@@ -292,8 +298,11 @@ const REFERRAL_STATUS_LABELS: Record<ReferralStatus, string> = {
 interface FullRecordModalProps {
   patient: Patient;
   liveSync?: ReturnType<typeof useVisitSync>;
+  publishLocal?: () => void;
+  clinicMessage?: string;
+  onDeviceChange?: (reading: import("../services/OfflineModeContext").DeviceReading, remove: boolean) => Promise<void>;
   onClose: () => void;
-  onAddPrescription: (rx: PrescriptionItem) => void;
+  onAddPrescription: (rx: PrescriptionItem) => Promise<boolean | void>;
   onAddVisit: (entry: TimelineEntry, newVitals?: VitalReading[]) => void;
   onAddLabReport: (report: LabReportItem) => void;
   onAddReferral: (referral: ReferralInfo) => void;
@@ -306,7 +315,7 @@ interface FullRecordModalProps {
 // Never persist copies of incoming field visits or override the worker's latest risk.
 type ClinicChart = Pick<Patient, "timeline" | "prescriptions" | "labReports" | "referral" | "vitals">;
 const chartKey = "karam-web.clinic.v1." + linkedPatient.id;
-function readClinicChart(): ClinicChart {
+export function readClinicChart(): ClinicChart {
   try {
     const chart = JSON.parse(localStorage.getItem(chartKey) || "{}");
     if (chart && ["timeline", "prescriptions", "labReports", "vitals"].every(k =>
@@ -320,15 +329,6 @@ function clinicEntries(patient: Patient): ClinicChart {
   return { prescriptions, labReports, referral, vitals, timeline: timeline?.filter(e => !e.fieldVisitId) };
 }
 
-function mergeTimeline(chart: ClinicChart, visits: DemoVisit[]): TimelineEntry[] {
-  const field = visits.map((v): TimelineEntry => ({
-    fieldVisitId: v.id, date: v.date, type: "triage", riskBand: v.risk,
-    summary: "KaramThunai field assessment", doctor: v.worker, bloodPressure: v.bloodPressure,
-    details: v.observations.join(" · "),
-  }));
-  return [...(chart.timeline ?? []), ...field].sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
-}
-
 function downloadBundle(bundle: unknown, filename: string) {
   const href = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2)], { type: "application/fhir+json" }));
   const a = document.createElement("a");
@@ -339,91 +339,9 @@ function downloadBundle(bundle: unknown, filename: string) {
 }
 
 // Local demo export. No external ABDM transaction is performed.
-function buildFHIRBundle(patient: Patient): Record<string, any> {
-  return {
-    resourceType: "Bundle",
-    type: "collection",
-    timestamp: new Date().toISOString(),
-    entry: [
-      {
-        resource: {
-          resourceType: "Patient",
-          id: patient.id,
-          identifier: [
-            ...(patient.abhaId ? [{ system: "https://healthid.ndhm.gov.in", value: patient.abhaId }] : []),
-            { system: "https://sevasetu.gov.in/patient-id", value: patient.id },
-          ],
-          name: [{ text: patient.name }],
-          gender: patient.sex === "M" ? "male" : patient.sex === "F" ? "female" : "unknown",
-          birthDate: patient.dob || undefined,
-          address: [{ text: [patient.village, patient.ward, patient.block].filter(Boolean).join(", ") }],
-        },
-      },
-      ...(patient.timeline || []).filter(e => e.clinicalVisit || e.fieldVisitId).map((e, i) => ({
-        resource: {
-          resourceType: "Encounter", id: e.fieldVisitId || "visit-" + (i+1), status: "finished",
-          class: {system: "http://terminology.hl7.org/CodeSystem/v3-ActCode", code: e.fieldVisitId ? "FLD" : "AMB"},
-          subject: {reference: "Patient/" + patient.id}, period: {start:e.date},
-          type: [{ text: e.summary }],
-          reasonCode: [e.riskBand, e.bloodPressure && "BP " + e.bloodPressure, e.details].filter(Boolean).map(text => ({text})),
-        }
-      })),
-      ...(patient.id === linkedPatient.id ? [] : patient.conditions || []).map((c, i) => ({
-        resource: {
-          resourceType: "Condition",
-          id: `cond-${i + 1}`,
-          clinicalStatus: { coding: [{ code: "active" }] },
-          code: {
-            coding: [{ system: "http://hl7.org/fhir/sid/icd-10", code: patient.icdCodes?.[i] || "R69" }],
-            text: c,
-          },
-          subject: { reference: `Patient/${patient.id}` },
-        },
-      })),
-      ...(patient.prescriptions || []).map((rx, idx) => ({
-        resource: {
-          resourceType: "MedicationRequest",
-          id: `medrx-${idx + 1}`,
-          status: (rx.status || "active").toLowerCase(),
-          intent: "order",
-          medicationCodeableConcept: { text: rx.drug },
-          subject: { reference: `Patient/${patient.id}` },
-          dosageInstruction: [{ text: `${rx.dosage} · ${rx.frequency} for ${rx.duration}` }],
-        },
-      })),
-      ...(patient.labReports || []).map((lab, idx) => ({
-        resource: {
-          resourceType: "Observation",
-          id: `obs-${idx + 1}`,
-          status: lab.status === "Pending" ? "registered" : "final",
-          code: {
-            coding: lab.loincCode ? [{ system: "http://loinc.org", code: lab.loincCode }] : undefined,
-            text: lab.testName,
-          },
-          subject: { reference: `Patient/${patient.id}` },
-          valueString: lab.status === "Pending" ? undefined : lab.result,
-        },
-      })),
-      ...(patient.referral ? [{
-        resource: {
-          resourceType: "ServiceRequest",
-          id: `ref-${patient.referral.id}`,
-          status: patient.referral.status === "outcome" ? "completed" : "active",
-          intent: "order",
-          category: [{ text: "Referral to Specialist / Higher Center" }],
-          subject: { reference: `Patient/${patient.id}` },
-          performer: [{ display: patient.referral.facility }],
-          reasonCode: [{ text: patient.referral.reason }],
-          note: patient.referral.counterReferralNotes ? [{ text: patient.referral.counterReferralNotes }] : [],
-        },
-      }] : []),
-    ],
-  };
-}
-
 function FullPatientRecordModal({
   patient,
-  liveSync,
+  liveSync, publishLocal, clinicMessage, onDeviceChange,
   onClose,
   onAddPrescription,
   onAddVisit,
@@ -458,6 +376,8 @@ function FullPatientRecordModal({
   // Modal Form States
   const [showAddEncounter, setShowAddEncounter] = useState(false);
   const [showAddRx, setShowAddRx] = useState(false);
+  const [editingRx, setEditingRx] = useState<PrescriptionItem>();
+  const [savingRx, setSavingRx] = useState(false);
   const [showAddLab, setShowAddLab] = useState(false);
   const [showAddReferral, setShowAddReferral] = useState(false);
   const [showUpdateReferralStage, setShowUpdateReferralStage] = useState(false);
@@ -476,6 +396,7 @@ function FullPatientRecordModal({
     details: "",
   });
 
+  const [rxStatus, setRxStatus] = useState<PrescriptionItem["status"]>("Active");
   const [newRx, setNewRx] = useState({
     drug: "",
     dosage: "",
@@ -587,20 +508,25 @@ function FullPatientRecordModal({
     });
   };
 
-  const handleCreateRx = (e: React.FormEvent) => {
+  const handleCreateRx = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newRx.drug.trim()) return;
     const item: PrescriptionItem = {
-      id: `RX-${Date.now().toString().slice(-4)}`,
+      id: editingRx?.id ?? crypto.randomUUID(),
       drug: newRx.drug,
       dosage: newRx.dosage || "As advised",
       frequency: newRx.frequency,
       duration: newRx.duration,
-      status: "Active",
-      prescribedBy: currentDoctorName,
-      prescribedOn: new Date().toISOString(),
+      status: editingRx ? rxStatus : "Active",
+      prescribedBy: editingRx?.prescribedBy ?? currentDoctorName,
+      prescribedOn: editingRx?.prescribedOn ?? new Date().toISOString(),
     };
-    onAddPrescription(item);
+    if (savingRx) return;
+    setSavingRx(true);
+    try {
+      if (await onAddPrescription(item) === false) return;
+    } finally { setSavingRx(false); }
+    setEditingRx(undefined);
     setShowAddRx(false);
     setNewRx({ drug: "", dosage: "", frequency: "Once daily (Morning)", duration: "14 Days" });
   };
@@ -609,7 +535,7 @@ function FullPatientRecordModal({
     e.preventDefault();
     if (!newLab.testName.trim()) return;
     const report: LabReportItem = {
-      id: `LAB-${Date.now().toString().slice(-4)}`,
+      id: "LAB-" + crypto.randomUUID(),
       testName: newLab.testName,
       loincCode: newLab.loincCode.trim(),
       result: newLab.result.trim() || "Pending",
@@ -625,7 +551,7 @@ function FullPatientRecordModal({
   const handleCreateReferral = (e: React.FormEvent) => {
     e.preventDefault();
     const referral: ReferralInfo = {
-      id: `REF-${Date.now().toString().slice(-5)}`,
+      id: "REF-" + crypto.randomUUID(),
       facility: newReferral.facility,
       transport: newReferral.transport,
       urgency: newReferral.urgency,
@@ -773,7 +699,8 @@ function FullPatientRecordModal({
           {liveSync && (
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
               <SyncState sync={liveSync} />
-              <span>Field visits and reviews sync with Firebase. Clinic entries stay in this browser.</span>
+              {publishLocal && <button type="button" className="text-blue-700 underline" onClick={publishLocal}>Sync saved clinic entries</button>}
+              {clinicMessage && <span role="status">{clinicMessage}</span>}
             </div>
           )}
 
@@ -791,6 +718,7 @@ function FullPatientRecordModal({
               </div>
               {patient.hasCloudRecord && <p role="status" className="text-sm text-slate-600">{t(fieldVisitMessages[fieldVisitStatus])}</p>}
               <CareOverview {...patient} fieldVisits={fieldVisits} />
+              <VitalTrends readings={patient.vitals} visits={liveSync?.visits}/>
               {liveSync && <VisitList visits={liveSync.visits} />}
               {patient.id === meena.id && <section className="rounded-xl border border-slate-200 bg-white p-4"><h4 className="font-semibold">Open follow-up tasks</h4><p>16 Dec · Bring blood pressure log to the PHC</p><p>21 Dec · Review discharge plan with the health worker</p></section>}
             </div>
@@ -1003,7 +931,11 @@ function FullPatientRecordModal({
                   <p className="text-[12px] text-slate-400"><UiText text={"Integrated with PHC Central Dispensary inventory & Patient Mobile App"} /></p>
                 </div>
                 <button
-                  onClick={() => setShowAddRx(true)}
+                  onClick={() => {
+                    setEditingRx(undefined);
+                    setNewRx({drug:"", dosage:"", frequency:"Once daily (Morning)", duration:"14 Days"});
+                    setShowAddRx(true);
+                  }}
                   className="flex items-center gap-1.5 px-4 py-2 bg-phc-blue text-white rounded-xl text-[12.5px] font-display font-semibold hover:bg-phc-blue-dark transition-all cursor-pointer shadow-xs"
                 >
                   <Plus size={14} /> <UiText text={"Prescribe Medication"} />
@@ -1092,13 +1024,17 @@ function FullPatientRecordModal({
                     <button type="button" onClick={() => setShowAddRx(false)} className="px-4 py-1.5 text-[12px] font-display border border-slate-200 rounded-xl text-slate-600 hover:bg-slate-50 cursor-pointer">
                       <UiText text={"Cancel"} />
                     </button>
-                    <button type="submit" className="px-5 py-1.5 bg-phc-blue text-white rounded-xl text-[12px] font-display font-semibold hover:bg-phc-blue-dark cursor-pointer shadow-xs">
+                    {editingRx && <label className="text-sm">Status <select value={rxStatus} onChange={e => setRxStatus(e.target.value as PrescriptionItem["status"])}>
+                      <option>Active</option><option>Completed</option><option>Discontinued</option>
+                    </select></label>}
+                    <button type="submit" disabled={savingRx} className="px-5 py-1.5 bg-phc-blue text-white rounded-xl text-[12px] font-display font-semibold hover:bg-phc-blue-dark cursor-pointer shadow-xs disabled:opacity-50">
                       <UiText text={"Save & Dispense"} />
                     </button>
                   </div>
                 </form>
               )}
 
+              {liveSync?.prescriptionError && <p role="alert">{liveSync.prescriptionError}</p>}
               {/* Prescriptions Table */}
               <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs">
                 <table className="w-full text-left">
@@ -1134,6 +1070,12 @@ function FullPatientRecordModal({
                             }`}>
                               {rx.status}
                             </span>
+                            {liveSync && <button type="button" className="ml-2 text-blue-700 underline" onClick={() => {
+                              setEditingRx(rx);
+                              setRxStatus(rx.status);
+                              setNewRx(rx);
+                              setShowAddRx(true);
+                            }}>Edit</button>}
                           </td>
                         </tr>
                       ))
@@ -1620,7 +1562,7 @@ function FullPatientRecordModal({
                 <p className="text-xs text-slate-500">Dashboard device ID · {liveSync.uid}</p>
                 <VisitList visits={liveSync.visits}/>
               </div>}
-              <OfflineVitalsPanel patientId={patient.id} patientName={patient.name}/>
+              <OfflineVitalsPanel onChange={onDeviceChange} patientId={patient.id} patientName={patient.name}/>
             </div>
           )}
 
@@ -1932,7 +1874,89 @@ export default function Patients({sync, requestedVisit, onOpened}: {
   const { user } = useAuth();
   const currentDoctorName = user?.name || "Dr. Rajesh Sharma (PHC Medical Officer)";
 
-  const [clinic, setClinic] = useState<ClinicChart>(readClinicChart);
+  const [legacy, setClinic] = useState<ClinicChart>(readClinicChart);
+  const [clinicMessage, setClinicMessage] = useState("");
+  const pendingKey = chartKey + ".pending";
+  const [pending, setPending] = useState<Record<string,ClinicEvent>>(() => {
+    try { return JSON.parse(localStorage.getItem(pendingKey) || "{}") ?? {}; }
+    catch { return {}; }
+  });
+  const clinic = useMemo(() => {
+    const remote = clinicChart({...pending, ...sync.events});
+    const timeline = [...remote.timeline];
+    for (const entry of legacy.timeline ?? []) {
+      if (!timeline.some(row => row.date === entry.date && row.summary === entry.summary)) timeline.push(entry);
+    }
+    return {
+      ...legacy, timeline, referral:remote.referral ?? legacy.referral,
+      labReports:[...remote.labReports, ...(legacy.labReports ?? []).filter(lab => !remote.labReports.some(row => row.id === lab.id))],
+      vitals:[...remote.vitals, ...(legacy.vitals ?? []).filter(v => !remote.vitals.some(row => row.timestamp === v.timestamp && row.type === v.type))],
+    };
+  }, [pending, sync.events, legacy]);
+
+  function updatePending(id:string, event?:ClinicEvent) {
+    setPending(previous => {
+      const next = {...previous};
+      if (event) next[id] = event;
+      else delete next[id];
+      try { localStorage.setItem(pendingKey, JSON.stringify(next)); } catch { /* session only */ }
+      return next;
+    });
+  }
+
+  async function sendEvent(id:string, event:ClinicEvent) {
+    const payload = JSON.parse(JSON.stringify({...event, patientId:linkedPatient.id}));
+    await setDoc(firestoreDoc(db, ...clinicPath, id), payload);
+    updatePending(id);
+  }
+
+  async function publishLocal() {
+    setClinicMessage("Sending saved entries…");
+    try {
+      for (const [id, event] of Object.entries(pending)) await sendEvent(id,event);
+      const history = legacy.timeline ?? [];
+      for (const entry of history) {
+        if (entry.fieldVisitId || !Number.isFinite(Date.parse(entry.date))) continue;
+        const lab = legacy.labReports?.find(row => entry.summary.startsWith("Diagnostic Lab: " + row.testName) && Math.abs(Date.parse(row.date)-Date.parse(entry.date)) < 1000);
+        const event = {
+          entry, lab, vitals:legacy.vitals?.filter(v => v.timestamp === entry.date),
+          referral:entry === history.find(row => row.type === "referral") ? legacy.referral : undefined,
+        };
+        const signature = new TextEncoder().encode(entry.date + "|" + entry.type + "|" + entry.summary);
+        const digest = await crypto.subtle.digest("SHA-256", signature);
+        const id = "legacy-" + Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2,"0")).join("");
+        await sendEvent(id, event);
+      }
+      for (const rx of legacy.prescriptions ?? []) {
+        const {id,...fields} = rx;
+        const ref = firestoreDoc(db,...prescriptionPath,id);
+        await runTransaction(db, async tx => {
+          if (!(await tx.get(ref)).exists()) tx.set(ref, fields);
+        });
+      }
+      setClinicMessage("Saved entries synced");
+    } catch { setClinicMessage("Sync incomplete. Check pairing and rules, then retry."); }
+  }
+
+  async function syncDevice(record:import("../services/OfflineModeContext").DeviceReading, remove:boolean) {
+    if (record.patientId !== linkedPatient.id) throw Error("Device patient mismatch");
+    if (remove) {
+      await deleteDoc(firestoreDoc(db,...clinicPath,record.id));
+      return;
+    }
+    const v = record.vitals;
+    const vitals:VitalReading[] = [];
+    function add(type:VitalReading["type"], value:number, unit:string) {
+      vitals.push({type, value:String(value), unit, source:"manual", timestamp:record.syncedAt});
+    }
+    if (v?.hrOk) add("HR", v.hr, "bpm");
+    if (v?.spo2Ok) add("SpO2", v.spo2, "%");
+    if (v?.tempOk) add("Temp", v.temp, "°C");
+    await sendEvent(record.id, {
+      entry:{deviceId:record.id, clinicalVisit:true, summary:"Approved device reading", date:record.syncedAt, type:"visit"},
+      vitals, image:record.image ?? undefined,
+    });
+  }
   const [registry, setRegistry] = useState<Patient[]>(loadRegister);
   const [cloudPatients, setCloudPatients] = useState<Patient[]>([]);
 
@@ -1943,17 +1967,17 @@ export default function Patients({sync, requestedVisit, onOpened}: {
     return matches.length === 1 ? matches[0] : local;
     });
     const [latest] = sync.visits;
-    if (!latest) return localRecords;
+    if (!latest && !sync.prescriptions.length && !Object.keys(sync.events).length) return localRecords;
     const linked: Patient = {
-      ...linkedPatient, ...clinic, timeline:mergeTimeline(clinic,sync.visits), sex:"F", dob:"", ward:"", block:"", asha:linkedPatient.worker,
-      cohort:"ANC", status:clinic.referral && clinic.referral.status !== "outcome" ? "referred" : "active", riskBand:latest.risk ?? "UNKNOWN",
-      visits:sync.visits.length + (clinic.timeline?.filter(e=>e.clinicalVisit).length ?? 0), lastVisit:latest.time, registeredAt:"",
+      ...linkedPatient, ...clinic, prescriptions:[...sync.prescriptions, ...(clinic.prescriptions ?? []).filter(rx => !sync.prescriptions.some(saved => saved.id === rx.id))], timeline:mergeTimeline(clinic,sync.visits), sex:"F", dob:"", ward:"", block:"", asha:linkedPatient.worker,
+      cohort:"ANC", status:clinic.referral && clinic.referral.status !== "outcome" ? "referred" : "active", riskBand:latest?.risk ?? "UNKNOWN",
+      visits:sync.visits.length + (clinic.timeline?.filter(e=>e.clinicalVisit).length ?? 0), lastVisit:latest?.time ?? "No field visits", registeredAt:"",
       syncStatus:sync.status === "Live" ? "synced" : "pending",
-      conditions:[latest.bloodPressure ? "BP " + latest.bloodPressure + " mmHg" : "BP not recorded", latest.time],
-      flags:[linkedPatient.id, sync.visits.length + " visits", latest.reviewed ? "Reviewed" : "Awaiting review", latest.seen ? "Acknowledged" : "Awaiting patient"],
+      conditions:[latest?.bloodPressure ? "BP " + latest.bloodPressure + " mmHg" : "BP not recorded", latest?.time ?? "No field visits"],
+      flags:[linkedPatient.id, sync.visits.length + " visits", latest?.reviewed ? "Reviewed" : "Awaiting review", latest?.seen ? "Acknowledged" : "Awaiting patient"],
     };
     return [linked, ...localRecords.filter(p=>p.id !== linked.id)];
-  }, [registry, cloudPatients, sync.visits, sync.status, clinic]);
+  }, [registry, cloudPatients, sync.visits, sync.status, sync.prescriptions, sync.events, clinic]);
   useEffect(() => { try { localStorage.setItem(registerKey, JSON.stringify(registry)); } catch { /* Keep the register available for this session. */ } }, [registry]);
   const [search, setSearch] = useState("");
   const [filterStatus, setFilterStatus] = useState("all");
@@ -1968,7 +1992,7 @@ export default function Patients({sync, requestedVisit, onOpened}: {
     if (patient) setFullRecordPatient(patient);
     onOpened(undefined);
   }, [requestedVisit, patients, onOpened]);
-  const fullRecordPatient = openedPatient && patients.find(p => p.id === openedPatient.id || (p.abhaId && p.abhaId === openedPatient.abhaId));
+  const fullRecordPatient = openedPatient && patients.find(p => p.id === openedPatient.id);
   const [showRegister, setShowRegister] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
   const [syncToast, setSyncToast] = useState<{ message: string; sub?: string } | null>(null);
@@ -2106,7 +2130,7 @@ export default function Patients({sync, requestedVisit, onOpened}: {
     showToast(`Registered new patient ${newPat.name}`, "Saved to PHC Registry");
   };
 
-  // Return true when this edit belongs to the local chart and requires no legacy cloud writes.
+  // Linked demo and local patients use separate paths from legacy cloud records.
   function saveChartEdit(updated: Patient) {
     setFullRecordPatient(updated);
     if (updated.hasCloudRecord) {
@@ -2114,10 +2138,19 @@ export default function Patients({sync, requestedVisit, onOpened}: {
       return false;
     }
     if (updated.id === linkedPatient.id) {
-      const entries = clinicEntries(updated);
-      setClinic(entries);
-      try { localStorage.setItem(chartKey, JSON.stringify(entries)); }
-      catch { showToast("Storage unavailable", "Changes are visible for this session only."); return true; }
+      const entry = updated.timeline?.[0];
+      if (!entry || entry.fieldVisitId) return true;
+      const id = crypto.randomUUID();
+      const event:ClinicEvent = {
+        entry, vitals:updated.vitals?.filter(v => v.timestamp === entry.date),
+        lab:updated.labReports !== fullRecordPatient?.labReports ? updated.labReports?.[0] : undefined,
+        referral:entry.type === "referral" ? updated.referral : undefined,
+      };
+      updatePending(id, event);
+      setClinicMessage("Sending to KaramNalam…");
+      void sendEvent(id,event).then(() => setClinicMessage("Clinic entry synced"))
+        .catch(() => setClinicMessage("Entry pending. Check pairing and rules, then sync saved entries."));
+      return true;
     } else {
       setRegistry(rows => rows.map(p => p.id === updated.id ? updated : p));
     }
@@ -2130,7 +2163,22 @@ export default function Patients({sync, requestedVisit, onOpened}: {
     if (!fullRecordPatient) return;
     const patientId = fullRecordPatient.id;
     const abhaId = fullRecordPatient.abhaId;
-    const updatedRxList = [rx, ...(fullRecordPatient.prescriptions || [])];
+    if (patientId === linkedPatient.id) {
+      if (sync.status !== "Live" || sync.rxStatus !== "Live" || sync.prescriptionError) {
+        showToast("Prescription sync unavailable", "Reconnect the dashboard and check Firestore rules.");
+        return false;
+      }
+      try {
+        const {id, ...fields} = rx;
+        await setDoc(firestoreDoc(db, ...prescriptionPath, id), fields);
+        showToast("Prescription synced", "Available in KaramNalam Medicines");
+        return true;
+      } catch {
+        showToast("Prescription could not be synced", "Check the dashboard pairing and Firestore rules.");
+        return false;
+      }
+    }
+    const updatedRxList = [rx, ...(fullRecordPatient.prescriptions || []).filter(item => item.id !== rx.id)];
     const newTimelineEntry: TimelineEntry = {
       date: new Date().toISOString(),
       type: "visit",
@@ -2825,6 +2873,9 @@ export default function Patients({sync, requestedVisit, onOpened}: {
         <FullPatientRecordModal
           key={fullRecordPatient.id}
           patient={fullRecordPatient}
+          publishLocal={fullRecordPatient.id === linkedPatient.id ? publishLocal : undefined}
+          clinicMessage={Object.keys(pending).length ? Object.keys(pending).length + " clinic entries pending" : clinicMessage}
+          onDeviceChange={fullRecordPatient.id === linkedPatient.id ? syncDevice : undefined}
           liveSync={fullRecordPatient.id === linkedPatient.id ? sync : undefined}
           onClose={() => setFullRecordPatient(null)}
           onAddPrescription={handleAddPrescription}
