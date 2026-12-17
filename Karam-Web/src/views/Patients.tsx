@@ -1,3 +1,5 @@
+import { linkedPatient, type DemoVisit } from "../services/demoVisits";
+import { SyncState, type useVisitSync, VisitList } from "../components/DeviceSync";
 
 import { UiText } from "@/i18n/Locale";
 import { useLocale } from "@/i18n/Locale";
@@ -73,7 +75,7 @@ import {
 
 type PatientStatus = "active" | "referred" | "discharged" | "critical";
 type SexType = "M" | "F";
-type RiskBand = "RED" | "YELLOW" | "GREEN";
+type RiskBand = "RED" | "YELLOW" | "GREEN" | "UNKNOWN";
 type SyncStatus = "synced" | "pending" | "offline";
 type ReferralStatus = "dispatched" | "in_transit" | "reached" | "seen" | "outcome";
 type Cohort = "ANC" | "TB" | "CHRONIC" | "CHILD" | "GENERAL";
@@ -88,6 +90,8 @@ interface VitalReading {
 }
 
 interface ReferralInfo {
+  transport?: string;
+  urgency?: RiskBand;
   id: string;
   facility: string;
   specialty: string;
@@ -98,6 +102,8 @@ interface ReferralInfo {
 }
 
 interface TimelineEntry {
+  fieldVisitId?: string;
+  clinicalVisit?: boolean;
   date: string;
   type: "visit" | "triage" | "referral" | "followup" | "sos" | "sync";
   summary: string;
@@ -179,6 +185,7 @@ const STATUS_META: Record<PatientStatus, { label: string; bg: string; text: stri
 };
 
 const RISK_META: Record<RiskBand, { label: string; bg: string; text: string; border: string; icon: string }> = {
+  UNKNOWN: { label: "Triage missing", bg: "bg-slate-50", text: "text-slate-700", border: "border-slate-300", icon: "" },
   RED:    { label: "High Risk",     bg: "bg-red-50",    text: "text-red-700",    border: "border-red-300",    icon: "🔴" },
   YELLOW: { label: "Moderate Risk", bg: "bg-amber-50",  text: "text-amber-700",  border: "border-amber-300",  icon: "🟡" },
   GREEN:  { label: "Normal / Low",  bg: "bg-emerald-50",text: "text-emerald-700",border: "border-emerald-300",icon: "🟢" },
@@ -245,6 +252,7 @@ export const getStatusMeta = (status?: string, hasReferral?: boolean) => {
 };
 
 export const getRiskMeta = (risk?: string) => {
+  if (risk === "UNKNOWN") return RISK_META.UNKNOWN;
   const norm = normalizeRiskBand(risk);
   return RISK_META[norm] || RISK_META.GREEN;
 };
@@ -283,6 +291,7 @@ const REFERRAL_STATUS_LABELS: Record<ReferralStatus, string> = {
 
 interface FullRecordModalProps {
   patient: Patient;
+  liveSync?: ReturnType<typeof useVisitSync>;
   onClose: () => void;
   onAddPrescription: (rx: PrescriptionItem) => void;
   onAddVisit: (entry: TimelineEntry, newVitals?: VitalReading[]) => void;
@@ -293,15 +302,43 @@ interface FullRecordModalProps {
   onDeletePatient?: (patient: Patient) => void;
 }
 
-/**
- * ABDM & FHIR R4 Bundle Generator
- * Generates an HL7/ABDM compliant collection bundle containing:
- * - Patient resource (with ABHA ID & Local ID)
- * - Active Condition resources (ICD-10 coded)
- * - MedicationRequest resources (from prescriptions)
- * - Observation resources (from lab reports, LOINC coded)
- * - ServiceRequest resource (if referred to higher center)
- */
+// Compose the linked chart from fresh Firebase visits and browser-only clinic entries.
+// Never persist copies of incoming field visits or override the worker's latest risk.
+type ClinicChart = Pick<Patient, "timeline" | "prescriptions" | "labReports" | "referral" | "vitals">;
+const chartKey = "karam-web.clinic.v1." + linkedPatient.id;
+function readClinicChart(): ClinicChart {
+  try {
+    const chart = JSON.parse(localStorage.getItem(chartKey) || "{}");
+    if (chart && ["timeline", "prescriptions", "labReports", "vitals"].every(k =>
+      chart[k] == null || Array.isArray(chart[k]))) return chart;
+  } catch { /* Storage unavailable. The live record can still be opened. */ }
+  return {};
+}
+
+function clinicEntries(patient: Patient): ClinicChart {
+  const { prescriptions, labReports, referral, vitals, timeline } = patient;
+  return { prescriptions, labReports, referral, vitals, timeline: timeline?.filter(e => !e.fieldVisitId) };
+}
+
+function mergeTimeline(chart: ClinicChart, visits: DemoVisit[]): TimelineEntry[] {
+  const field = visits.map((v): TimelineEntry => ({
+    fieldVisitId: v.id, date: v.date, type: "triage", riskBand: v.risk,
+    summary: "KaramThunai field assessment", doctor: v.worker, bloodPressure: v.bloodPressure,
+    details: v.observations.join(" · "),
+  }));
+  return [...(chart.timeline ?? []), ...field].sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
+}
+
+function downloadBundle(bundle: unknown, filename: string) {
+  const href = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2)], { type: "application/fhir+json" }));
+  const a = document.createElement("a");
+  a.href = href;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(href), 1000);
+}
+
+// Local demo export. No external ABDM transaction is performed.
 function buildFHIRBundle(patient: Patient): Record<string, any> {
   return {
     resourceType: "Bundle",
@@ -319,10 +356,19 @@ function buildFHIRBundle(patient: Patient): Record<string, any> {
           name: [{ text: patient.name }],
           gender: patient.sex === "M" ? "male" : patient.sex === "F" ? "female" : "unknown",
           birthDate: patient.dob || undefined,
-          address: [{ text: `${patient.village || ""}, ${patient.ward || ""}, ${patient.block || ""}, Bihar` }],
+          address: [{ text: [patient.village, patient.ward, patient.block].filter(Boolean).join(", ") }],
         },
       },
-      ...(patient.conditions || []).map((c, i) => ({
+      ...(patient.timeline || []).filter(e => e.clinicalVisit || e.fieldVisitId).map((e, i) => ({
+        resource: {
+          resourceType: "Encounter", id: e.fieldVisitId || "visit-" + (i+1), status: "finished",
+          class: {system: "http://terminology.hl7.org/CodeSystem/v3-ActCode", code: e.fieldVisitId ? "FLD" : "AMB"},
+          subject: {reference: "Patient/" + patient.id}, period: {start:e.date},
+          type: [{ text: e.summary }],
+          reasonCode: [e.riskBand, e.bloodPressure && "BP " + e.bloodPressure, e.details].filter(Boolean).map(text => ({text})),
+        }
+      })),
+      ...(patient.id === linkedPatient.id ? [] : patient.conditions || []).map((c, i) => ({
         resource: {
           resourceType: "Condition",
           id: `cond-${i + 1}`,
@@ -349,13 +395,13 @@ function buildFHIRBundle(patient: Patient): Record<string, any> {
         resource: {
           resourceType: "Observation",
           id: `obs-${idx + 1}`,
-          status: "final",
+          status: lab.status === "Pending" ? "registered" : "final",
           code: {
-            coding: [{ system: "http://loinc.org", code: lab.loincCode }],
+            coding: lab.loincCode ? [{ system: "http://loinc.org", code: lab.loincCode }] : undefined,
             text: lab.testName,
           },
           subject: { reference: `Patient/${patient.id}` },
-          valueString: lab.result,
+          valueString: lab.status === "Pending" ? undefined : lab.result,
         },
       })),
       ...(patient.referral ? [{
@@ -377,6 +423,7 @@ function buildFHIRBundle(patient: Patient): Record<string, any> {
 
 function FullPatientRecordModal({
   patient,
+  liveSync,
   onClose,
   onAddPrescription,
   onAddVisit,
@@ -387,7 +434,8 @@ function FullPatientRecordModal({
   onDeletePatient,
 }: FullRecordModalProps) {
   const { locale, t } = useLocale();
-  const [activeTab, setActiveTab] = useState<"overview" | "timeline" | "prescriptions" | "labs" | "referral" | "abdm" | "device">("overview");
+  const [activeTab, setActiveTab] = useState<"overview" | "timeline" | "prescriptions" | "labs" | "referral" | "abdm" | "device">("timeline");
+  const visitsById = useMemo(() => new Map(liveSync?.visits.map(v => [v.id, v])), [liveSync?.visits]);
   const [fieldVisits, setFieldVisits] = useState<FieldVisit[]>([]);
   const [fieldVisitStatus, setFieldVisitStatus] = useState<FieldVisitStatus>("loading");
 
@@ -506,6 +554,7 @@ function FullPatientRecordModal({
     const facility = newEncounter.facility.trim();
     const bloodPressure = newEncounter.bp.trim();
     const entry: TimelineEntry = {
+      clinicalVisit: true,
       date: recordedAt,
       type: newEncounter.type,
       summary: newEncounter.summary.trim() || `Clinical ${newEncounter.type} completed by ${newEncounter.doctor || currentDoctorName}.`,
@@ -549,7 +598,7 @@ function FullPatientRecordModal({
       duration: newRx.duration,
       status: "Active",
       prescribedBy: currentDoctorName,
-      prescribedOn: "Today",
+      prescribedOn: new Date().toISOString(),
     };
     onAddPrescription(item);
     setShowAddRx(false);
@@ -562,11 +611,11 @@ function FullPatientRecordModal({
     const report: LabReportItem = {
       id: `LAB-${Date.now().toString().slice(-4)}`,
       testName: newLab.testName,
-      loincCode: newLab.loincCode || "9999-9",
-      result: newLab.result || "Report normal",
-      referenceRange: newLab.referenceRange || "Standard range",
-      status: newLab.status,
-      date: "Today",
+      loincCode: newLab.loincCode.trim(),
+      result: newLab.result.trim() || "Pending",
+      referenceRange: newLab.referenceRange.trim(),
+      status: newLab.result.trim() ? newLab.status : "Pending",
+      date: new Date().toISOString(),
     };
     onAddLabReport(report);
     setShowAddLab(false);
@@ -578,11 +627,13 @@ function FullPatientRecordModal({
     const referral: ReferralInfo = {
       id: `REF-${Date.now().toString().slice(-5)}`,
       facility: newReferral.facility,
+      transport: newReferral.transport,
+      urgency: newReferral.urgency,
       specialty: newReferral.specialty,
       status: "dispatched",
-      createdAt: "Today",
+      createdAt: new Date().toISOString(),
       reason: newReferral.reason.trim() || `Specialist ${newReferral.specialty} tertiary evaluation required.`,
-      counterReferralNotes: "Referral order dispatched with ambulance priority. Awaiting specialist intake.",
+      counterReferralNotes: "",
     };
     onAddReferral(referral);
     setShowAddReferral(false);
@@ -596,15 +647,19 @@ function FullPatientRecordModal({
 
   const fhirBundle = useMemo(() => buildFHIRBundle(patient), [patient]);
 
-  const copyFHIR = () => {
-    navigator.clipboard.writeText(JSON.stringify(fhirBundle, null, 2));
-    setCopiedFHIR(true);
-    setTimeout(() => setCopiedFHIR(false), 2000);
+  const copyFHIR = async () => {
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(fhirBundle, null, 2));
+      setCopiedFHIR(true);
+      setTimeout(() => setCopiedFHIR(false), 2000);
+    } catch {
+      window.alert("Clipboard unavailable. Use Export FHIR R4 Bundle to save the JSON file.");
+    }
   };
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-6xl h-[92vh] bg-white rounded-2xl overflow-hidden shadow-2xl flex flex-col border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
+      <div role="dialog" aria-modal="true" aria-label={patient.name + " patient record"} className="w-full max-w-[1200px] h-[90vh] bg-white rounded-2xl overflow-hidden shadow-2xl flex flex-col border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
 
         {/* Modal Top Banner */}
         <div className="bg-slate-900 text-white px-3 sm:px-6 py-4 flex items-start justify-between gap-2 border-b border-slate-800 flex-shrink-0">
@@ -641,7 +696,7 @@ function FullPatientRecordModal({
                 )}
                 <span className="text-slate-400 font-sans">
                   <MapPin size={12} className="inline mr-1 text-slate-400" />
-                  {patient.village}, {patient.ward}, {patient.block}
+                  {[patient.village, patient.ward, patient.block].filter(Boolean).join(", ")}
                 </span>
                 {patient.asha && (
                   <span className="text-emerald-300 font-sans">
@@ -653,12 +708,16 @@ function FullPatientRecordModal({
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            <div className="hidden lg:block mr-3 text-right">
+              <div className="text-[10px] text-slate-300 font-bold tracking-widest">LONGITUDINAL FHIR R4 RECORD</div>
+              <span className="text-xs text-emerald-300">{liveSync ? "KaramThunai · " + liveSync.status : "PHC register"}</span>
+            </div>
             {onDeletePatient && (
               <button
                 type="button"
                 onClick={() => onDeletePatient(patient)}
                 className="flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-xl bg-red-500/20 hover:bg-red-600 text-red-300 hover:text-white border border-red-500/30 text-[12px] font-display font-semibold transition-colors cursor-pointer"
-                title="Delete Patient Record"
+                title={liveSync ? "Delete local clinic entries only" : "Delete Patient Record"}
               >
                 <Trash2 size={13} />
                 <span className="sr-only sm:not-sr-only"><UiText text={"Delete"} /></span>
@@ -675,10 +734,10 @@ function FullPatientRecordModal({
         </div>
 
         {/* Tab Navigation */}
-        <div className="flex items-center gap-1 overflow-x-auto px-3 sm:px-6 border-b border-slate-200 bg-slate-50 flex-shrink-0">
+        <div className="flex items-stretch overflow-x-auto px-2 sm:px-4 border-b border-slate-200 bg-slate-50 flex-shrink-0">
           {[
-            { id: "overview",      label: "Care Overview",           icon: <ClipboardCheck size={14} /> },
             { id: "timeline",      label: "Encounters & Timeline",   icon: <Activity size={14} />, badge: patient.timeline?.length },
+            { id: "overview",      label: "Care Overview",           icon: <ClipboardCheck size={14} /> },
             { id: "prescriptions", label: "Prescriptions & Regimen", icon: <Pill size={14} />, badge: patient.prescriptions?.length },
             { id: "labs",          label: "Lab & Diagnostics (LOINC)", icon: <FlaskConical size={14} />, badge: patient.labReports?.length },
             { id: "referral",      label: "Referral Pathway",         icon: <CornerUpRight size={14} />, alert: !!patient.referral },
@@ -688,7 +747,8 @@ function FullPatientRecordModal({
             <button
               key={tab.id}
               onClick={() => setActiveTab(tab.id as any)}
-              className={`flex shrink-0 items-center gap-2 whitespace-nowrap px-4 py-3.5 text-[13px] font-display font-semibold border-b-2 transition-all cursor-pointer ${
+              aria-pressed={activeTab === tab.id}
+              className={`flex min-w-[138px] flex-1 items-center justify-center gap-1.5 px-2 py-3 text-[12.5px] leading-5 font-display font-semibold border-b-2 transition-all cursor-pointer [&>svg]:shrink-0 ${
                 activeTab === tab.id
                   ? "border-phc-blue text-phc-blue bg-white"
                   : "border-transparent text-slate-500 hover:text-slate-900 hover:bg-slate-100/60"
@@ -709,7 +769,13 @@ function FullPatientRecordModal({
         </div>
 
         {/* Tab Content Area */}
-        <div className="flex-1 overflow-y-auto p-3 sm:p-6 bg-slate-50/40">
+        <div key={activeTab} className="flex-1 overflow-y-auto p-3 sm:p-6 bg-slate-50/40">
+          {liveSync && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+              <SyncState sync={liveSync} />
+              <span>Field visits and reviews sync with Firebase. Clinic entries stay in this browser.</span>
+            </div>
+          )}
 
           {activeTab === "overview" && (
             <div className="space-y-4">
@@ -725,6 +791,7 @@ function FullPatientRecordModal({
               </div>
               {patient.hasCloudRecord && <p role="status" className="text-sm text-slate-600">{t(fieldVisitMessages[fieldVisitStatus])}</p>}
               <CareOverview {...patient} fieldVisits={fieldVisits} />
+              {liveSync && <VisitList visits={liveSync.visits} />}
               {patient.id === meena.id && <section className="rounded-xl border border-slate-200 bg-white p-4"><h4 className="font-semibold">Open follow-up tasks</h4><p>16 Dec · Bring blood pressure log to the PHC</p><p>21 Dec · Review discharge plan with the health worker</p></section>}
             </div>
           )}
@@ -802,6 +869,7 @@ function FullPatientRecordModal({
                         onChange={e => setNewEncounter({ ...newEncounter, riskBand: e.target.value as RiskBand })}
                         className="w-full px-3 py-2 text-[12.5px] border border-slate-200 rounded-xl focus:border-phc-blue outline-none bg-white"
                       >
+                        {newEncounter.riskBand === "UNKNOWN" && <option value="UNKNOWN">Not recorded</option>}
                         <option value="GREEN"><UiText text={"GREEN — Routine Clinical Follow-up"} /></option>
                         <option value="YELLOW"><UiText text={"YELLOW — Urgent Follow-up Required"} /></option>
                         <option value="RED"><UiText text={"RED — High Risk / Emergency Watch"} /></option>
@@ -881,7 +949,15 @@ function FullPatientRecordModal({
                     <UiText text={"No prior clinical encounters recorded for this patient."} />
                   </div>
                 ) : (
-                  (patient.timeline || []).map((entry, idx) => (
+                  (patient.timeline || []).map((entry, idx) => entry.fieldVisitId && visitsById.has(entry.fieldVisitId) ? (
+                    <div key={entry.fieldVisitId} className="flex items-start gap-4 border-b border-slate-100 pb-2 last:border-0">
+                      <div className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-blue-700 text-white"><Activity size={16}/></div>
+                      <div className="min-w-0 flex-1">
+                        <strong className="text-sm text-slate-800">{entry.summary} · {entry.doctor}</strong>
+                        <VisitList visits={[visitsById.get(entry.fieldVisitId)!]}/>
+                      </div>
+                    </div>
+                  ) : (
                     <div key={idx} className="flex items-start gap-4 pb-4 border-b border-slate-100 last:border-0 last:pb-0">
                       <div className={`w-9 h-9 rounded-xl flex items-center justify-center flex-shrink-0 text-white font-display font-bold text-xs ${
                         entry.type === "sos" ? "bg-red-500" : entry.type === "referral" ? "bg-violet-500" : entry.type === "triage" ? "bg-amber-500" : "bg-phc-blue"
@@ -903,6 +979,8 @@ function FullPatientRecordModal({
                           </div>
                           <span className="text-[11.5px] font-mono text-slate-500">{formatEncounterDate(entry.date, locale)}</span>
                         </div>
+                        {entry.details && <p className="mt-1 text-sm text-slate-600">{entry.details}</p>}
+                        {entry.bloodPressure && <p className="mt-1 text-sm text-slate-700">BP {entry.bloodPressure} mmHg</p>}
                         {(entry.doctor || entry.facility) && (
                           <div className="text-[12px] text-slate-500 mt-1 font-display">
                             {[entry.doctor, entry.facility].filter(Boolean).join(" · ")}
@@ -1226,7 +1304,7 @@ function FullPatientRecordModal({
                               {lab.status}
                             </span>
                           </td>
-                          <td className="px-5 py-3.5 text-slate-400 font-mono text-[11px]">{lab.date}</td>
+                          <td className="px-5 py-3.5 text-slate-400 font-mono text-[11px]">{formatEncounterDate(lab.date, locale)}</td>
                         </tr>
                       ))
                     )}
@@ -1247,6 +1325,7 @@ function FullPatientRecordModal({
                         <UiText text={"Active Inter-Facility Referral"} />
                       </span>
                       <h3 className="font-display font-bold text-xl text-slate-900 mt-1">{patient.referral.facility}</h3>
+                      <p className="text-xs text-slate-600">{[patient.referral.urgency, patient.referral.transport].filter(Boolean).join(" · ")}</p>
                       <div className="text-[13px] text-violet-700 font-medium">{patient.referral.specialty} <UiText text={"Department"} /></div>
                     </div>
                     <div className="text-right flex flex-col items-end gap-1.5">
@@ -1500,9 +1579,9 @@ function FullPatientRecordModal({
                   <div className="text-[11px] font-display font-bold text-slate-500 uppercase">ABDM Federated Consent Artifact</div>
                   <div className="text-[12.5px] text-slate-700 bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-1">
                     <div>• Purpose: <span className="font-semibold"><UiText text={"Care Management / Continuity of Care"} /></span></div>
-                    <div>• HIP: <span className="font-semibold">Patna Rural PHC (Danapur Block)</span></div>
+                    <div>Source · <span className="font-semibold">{liveSync ? "KaramThunai and PHC demo" : "PHC register"}</span></div>
                     <div>• Health Info Types: <span className="font-semibold">Diagnostic Report, Prescription, Care Plan</span></div>
-                    <div>• Consent Status: <span className="text-emerald-600 font-bold">GRANTED (Valid until Dec 2026)</span></div>
+                    <div>Consent status · No verified ABDM consent on file</div>
                   </div>
                 </div>
               </div>
@@ -1524,7 +1603,7 @@ function FullPatientRecordModal({
                   </pre>
                 </div>
                 <button
-                  onClick={copyFHIR}
+                  onClick={() => downloadBundle(fhirBundle, patient.id + "-FHIR.json")}
                   className="w-full py-2.5 bg-phc-blue text-white rounded-xl text-[12.5px] font-display font-semibold hover:bg-phc-blue-dark transition-all cursor-pointer flex items-center justify-center gap-2"
                 >
                   <Download size={14} /> Export FHIR R4 Bundle
@@ -1535,10 +1614,14 @@ function FullPatientRecordModal({
 
           {/* TAB 6: Device Sync (Offline ESP Mode) */}
           {activeTab === "device" && (
-            <OfflineVitalsPanel
-              patientId={patient.id}
-              patientName={patient.name}
-            />
+            <div className="space-y-5">
+              {liveSync && <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <h3 className="font-bold">KaramThunai · KaramNalam</h3>
+                <p className="text-xs text-slate-500">Dashboard device ID · {liveSync.uid}</p>
+                <VisitList visits={liveSync.visits}/>
+              </div>}
+              <OfflineVitalsPanel patientId={patient.id} patientName={patient.name}/>
+            </div>
           )}
 
         </div>
@@ -1840,18 +1923,37 @@ function loadRegister(): Patient[] {
   return [meena];
 }
 
-export default function Patients() {
+export default function Patients({sync, requestedVisit, onOpened}: {
+  sync: ReturnType<typeof useVisitSync>;
+  requestedVisit?: string;
+  onOpened: (id: undefined) => void;
+}) {
   const { t } = useLocale();
   const { user } = useAuth();
   const currentDoctorName = user?.name || "Dr. Rajesh Sharma (PHC Medical Officer)";
 
+  const [clinic, setClinic] = useState<ClinicChart>(readClinicChart);
   const [registry, setRegistry] = useState<Patient[]>(loadRegister);
   const [cloudPatients, setCloudPatients] = useState<Patient[]>([]);
-  const patients = useMemo(() => registry.map(local => {
+
+  const patients = useMemo(() => {
+    const localRecords = registry.map(local => {
     const abha = normalizeAbhaNumber(local.abhaId);
     const matches = cloudPatients.filter(p => abha && normalizeAbhaNumber(p.abhaId) === abha);
     return matches.length === 1 ? matches[0] : local;
-  }), [registry, cloudPatients]);
+    });
+    const [latest] = sync.visits;
+    if (!latest) return localRecords;
+    const linked: Patient = {
+      ...linkedPatient, ...clinic, timeline:mergeTimeline(clinic,sync.visits), sex:"F", dob:"", ward:"", block:"", asha:linkedPatient.worker,
+      cohort:"ANC", status:clinic.referral && clinic.referral.status !== "outcome" ? "referred" : "active", riskBand:latest.risk ?? "UNKNOWN",
+      visits:sync.visits.length + (clinic.timeline?.filter(e=>e.clinicalVisit).length ?? 0), lastVisit:latest.time, registeredAt:"",
+      syncStatus:sync.status === "Live" ? "synced" : "pending",
+      conditions:[latest.bloodPressure ? "BP " + latest.bloodPressure + " mmHg" : "BP not recorded", latest.time],
+      flags:[linkedPatient.id, sync.visits.length + " visits", latest.reviewed ? "Reviewed" : "Awaiting review", latest.seen ? "Acknowledged" : "Awaiting patient"],
+    };
+    return [linked, ...localRecords.filter(p=>p.id !== linked.id)];
+  }, [registry, cloudPatients, sync.visits, sync.status, clinic]);
   useEffect(() => { try { localStorage.setItem(registerKey, JSON.stringify(registry)); } catch { /* Keep the register available for this session. */ } }, [registry]);
   const [search, setSearch] = useState("");
   const [filterStatus, setFilterStatus] = useState("all");
@@ -1860,6 +1962,12 @@ export default function Patients() {
   const [viewMode, setViewMode] = useState<"table" | "cards">("cards");
   const [selectedPatient, setSelectedPatient] = useState<Patient | null>(null);
   const [openedPatient, setFullRecordPatient] = useState<Patient | null>(null);
+  useEffect(() => {
+    if (!requestedVisit) return;
+    const patient = patients.find(p=>p.id === linkedPatient.id);
+    if (patient) setFullRecordPatient(patient);
+    onOpened(undefined);
+  }, [requestedVisit, patients, onOpened]);
   const fullRecordPatient = openedPatient && patients.find(p => p.id === openedPatient.id || (p.abhaId && p.abhaId === openedPatient.abhaId));
   const [showRegister, setShowRegister] = useState(false);
   const [showFilters, setShowFilters] = useState(false);
@@ -1870,8 +1978,17 @@ export default function Patients() {
   const confirmDeletePatient = async () => {
     if (!patientToDelete) return;
     const pId = patientToDelete.id;
+    if (pId === linkedPatient.id) {
+      try { localStorage.removeItem(chartKey); }
+      catch { showToast("Could not remove local entries", "Check browser storage permissions."); return; }
+      setClinic({});
+      setPatientToDelete(null);
+      setFullRecordPatient(null);
+      showToast("Local clinic entries cleared", "Firebase visits are unchanged.");
+      return;
+    }
     const pName = patientToDelete.name;
-    setRegistry(prev => prev.filter((_, index) => patients[index].id !== pId));
+    setRegistry(prev => prev.filter(row => row.id !== pId));
     if (fullRecordPatient?.id === pId) {
       setFullRecordPatient(null);
     }
@@ -1989,6 +2106,25 @@ export default function Patients() {
     showToast(`Registered new patient ${newPat.name}`, "Saved to PHC Registry");
   };
 
+  // Return true when this edit belongs to the local chart and requires no legacy cloud writes.
+  function saveChartEdit(updated: Patient) {
+    setFullRecordPatient(updated);
+    if (updated.hasCloudRecord) {
+      setCloudPatients(rows => rows.map(p => p.id === updated.id ? updated : p));
+      return false;
+    }
+    if (updated.id === linkedPatient.id) {
+      const entries = clinicEntries(updated);
+      setClinic(entries);
+      try { localStorage.setItem(chartKey, JSON.stringify(entries)); }
+      catch { showToast("Storage unavailable", "Changes are visible for this session only."); return true; }
+    } else {
+      setRegistry(rows => rows.map(p => p.id === updated.id ? updated : p));
+    }
+    showToast("Record updated", "Saved in this browser");
+    return true;
+  }
+
   // 1. Add Prescription
   const handleAddPrescription = async (rx: PrescriptionItem) => {
     if (!fullRecordPatient) return;
@@ -1996,7 +2132,7 @@ export default function Patients() {
     const abhaId = fullRecordPatient.abhaId;
     const updatedRxList = [rx, ...(fullRecordPatient.prescriptions || [])];
     const newTimelineEntry: TimelineEntry = {
-      date: "Today",
+      date: new Date().toISOString(),
       type: "visit",
       summary: `Prescription: ${rx.drug} (${rx.dosage}, ${rx.frequency}) for ${rx.duration}`,
       doctor: rx.prescribedBy || currentDoctorName,
@@ -2009,13 +2145,7 @@ export default function Patients() {
       timeline: updatedTimeline,
     };
 
-    setFullRecordPatient(updatedPatient);
-    if (!updatedPatient.hasCloudRecord) {
-      showToast("Record updated", "Saved in this browser");
-      return;
-    }
-    if (updatedPatient.hasCloudRecord) setCloudPatients(prev => prev.map(p => p.id === patientId ? updatedPatient : p));
-    else setRegistry(prev => prev.map(p => p.id === patientId ? updatedPatient : p));
+    if (saveChartEdit(updatedPatient)) return;
 
     showToast(`Prescription for ${rx.drug} saved & synced to Patient App (ABHA)`, `Dosage: ${rx.dosage} · Prescribed by ${rx.prescribedBy || currentDoctorName}`);
 
@@ -2054,13 +2184,7 @@ export default function Patients() {
       riskBand: entry.riskBand || fullRecordPatient.riskBand,
     };
 
-    setFullRecordPatient(updatedPatient);
-    if (!updatedPatient.hasCloudRecord) {
-      showToast("Record updated", "Saved in this browser");
-      return;
-    }
-    if (updatedPatient.hasCloudRecord) setCloudPatients(prev => prev.map(p => p.id === patientId ? updatedPatient : p));
-    else setRegistry(prev => prev.map(p => p.id === patientId ? updatedPatient : p));
+    if (saveChartEdit(updatedPatient)) return;
 
     showToast("Saving visit encounter", `Recorded by ${entry.doctor || currentDoctorName}`);
     const saved = await savePatientClinicalRecord(patientId, {
@@ -2098,10 +2222,10 @@ export default function Patients() {
     const abhaId = fullRecordPatient.abhaId;
     const updatedLabs = [report, ...(fullRecordPatient.labReports || [])];
     const newTimelineEntry: TimelineEntry = {
-      date: "Today",
+      date: new Date().toISOString(),
       type: "visit",
       summary: `Diagnostic Lab: ${report.testName} (LOINC ${report.loincCode}) — Result: ${report.result}`,
-      riskBand: report.status === "Abnormal" ? "RED" : "GREEN",
+      riskBand: report.status === "Pending" ? undefined : report.status === "Abnormal" ? "RED" : "GREEN",
       doctor: currentDoctorName,
     };
     const updatedTimeline = [newTimelineEntry, ...(fullRecordPatient.timeline || [])];
@@ -2112,13 +2236,7 @@ export default function Patients() {
       timeline: updatedTimeline,
     };
 
-    setFullRecordPatient(updatedPatient);
-    if (!updatedPatient.hasCloudRecord) {
-      showToast("Record updated", "Saved in this browser");
-      return;
-    }
-    if (updatedPatient.hasCloudRecord) setCloudPatients(prev => prev.map(p => p.id === patientId ? updatedPatient : p));
-    else setRegistry(prev => prev.map(p => p.id === patientId ? updatedPatient : p));
+    if (saveChartEdit(updatedPatient)) return;
 
     showToast(`Diagnostic order (${report.testName}) saved & synced to Patient App`, `LOINC ${report.loincCode} · Status: ${report.status}`);
 
@@ -2146,10 +2264,10 @@ export default function Patients() {
     const patientId = fullRecordPatient.id;
     const abhaId = fullRecordPatient.abhaId;
     const newTimelineEntry: TimelineEntry = {
-      date: "Today",
+      date: new Date().toISOString(),
       type: "referral",
       summary: `Tertiary Referral Dispatched: ${referral.facility} (${referral.specialty})`,
-      riskBand: fullRecordPatient.riskBand === "RED" ? "RED" : "YELLOW",
+      riskBand: referral.urgency,
       doctor: currentDoctorName,
       details: referral.reason,
     };
@@ -2162,13 +2280,7 @@ export default function Patients() {
       timeline: updatedTimeline,
     };
 
-    setFullRecordPatient(updatedPatient);
-    if (!updatedPatient.hasCloudRecord) {
-      showToast("Record updated", "Saved in this browser");
-      return;
-    }
-    if (updatedPatient.hasCloudRecord) setCloudPatients(prev => prev.map(p => p.id === patientId ? updatedPatient : p));
-    else setRegistry(prev => prev.map(p => p.id === patientId ? updatedPatient : p));
+    if (saveChartEdit(updatedPatient)) return;
 
     showToast(`Specialist referral dispatched & synced to Patient App`, `Department: ${referral.specialty} · Priority: ${fullRecordPatient.riskBand}`);
 
@@ -2231,7 +2343,7 @@ export default function Patients() {
     };
 
     const newTimelineEntry: TimelineEntry = {
-      date: "Today",
+      date: new Date().toISOString(),
       type: "referral",
       summary: `Referral Stage Updated: ${REFERRAL_STATUS_LABELS[stage] || stage}${notes ? ` — "${notes}"` : ""}`,
       doctor: currentDoctorName,
@@ -2244,13 +2356,7 @@ export default function Patients() {
       timeline: updatedTimeline,
     };
 
-    setFullRecordPatient(updatedPatient);
-    if (!updatedPatient.hasCloudRecord) {
-      showToast("Record updated", "Saved in this browser");
-      return;
-    }
-    if (updatedPatient.hasCloudRecord) setCloudPatients(prev => prev.map(p => p.id === patientId ? updatedPatient : p));
-    else setRegistry(prev => prev.map(p => p.id === patientId ? updatedPatient : p));
+    if (saveChartEdit(updatedPatient)) return;
 
     showToast(`Referral progression updated & synced (${REFERRAL_STATUS_LABELS[stage] || stage})`, notes || "Inter-facility status synchronized");
 
@@ -2330,11 +2436,10 @@ export default function Patients() {
         <div className="flex items-center gap-2.5">
           <button
             onClick={() => {
-              const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(patients, null, 2));
-              const a = document.createElement("a");
-              a.href = dataStr;
-              a.download = "Karam_Patients_FHIR.json";
-              a.click();
+              downloadBundle({
+                resourceType: "Bundle", type: "collection", timestamp: new Date().toISOString(),
+                entry: patients.map(patient => ({resource: buildFHIRBundle(patient)}))
+              }, "Karam_Patients_FHIR.json");
             }}
             className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl border border-slate-200 bg-white text-slate-700 text-[13px] font-display font-semibold hover:bg-slate-50 transition-all cursor-pointer shadow-xs"
           >
@@ -2485,6 +2590,15 @@ export default function Patients() {
         </div>
       )}
 
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-medium text-slate-600">KaramThunai · {sync.visits.length} visits for PAT-101</span>
+        <SyncState sync={sync} />
+      </div>
+      {sync.status === "Live" && sync.visits.length > 0 && !sync.visits[0].risk && (
+        <p role="status" className="rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          Sunita Devi · Latest visit {sync.visits[0].id} has no triage colour. In KaramThunai, open Records → this visit → Sync visit details.
+        </p>
+      )}
       {/* CARDS VIEW */}
       {viewMode === "cards" && (
         <div className="grid grid-cols-3 gap-5">
@@ -2497,7 +2611,7 @@ export default function Patients() {
                 key={p.id}
                 onClick={() => setFullRecordPatient(p)}
                 className={`bg-white border rounded-2xl p-5 cursor-pointer transition-all hover:shadow-md hover:border-phc-blue/60 group relative flex flex-col justify-between ${
-                  p.riskBand === "RED" ? "border-l-4 border-l-red-500" : p.riskBand === "YELLOW" ? "border-l-4 border-l-amber-500" : "border-slate-200"
+                  p.riskBand === "RED" ? "border-l-4 border-l-red-500" : p.riskBand === "YELLOW" ? "border-l-4 border-l-amber-500" : p.riskBand === "GREEN" ? "border-l-4 border-l-emerald-500" : "border-slate-200"
                 }`}
               >
                 <div>
@@ -2505,7 +2619,7 @@ export default function Patients() {
                   <div className="flex items-start justify-between gap-3 mb-3">
                     <div className="flex items-center gap-3">
                       <div className={`w-11 h-11 rounded-2xl flex items-center justify-center font-display font-bold text-[13px] text-white shadow-xs ${
-                        p.riskBand === "RED" ? "bg-red-500" : p.riskBand === "YELLOW" ? "bg-amber-500" : "bg-phc-blue"
+                        p.riskBand === "RED" ? "bg-red-500" : p.riskBand === "YELLOW" ? "bg-amber-500" : p.riskBand === "GREEN" ? "bg-emerald-600" : "bg-slate-500"
                       }`}>
                         {p.name.split(" ").map(n => n[0]).join("").slice(0, 2)}
                       </div>
@@ -2523,7 +2637,7 @@ export default function Patients() {
                       <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-display font-bold border ${rm.bg} ${rm.text} ${rm.border}`}>
                         {rm.icon} {rm.label}
                       </span>
-                      <button
+                      <button hidden={p.id === linkedPatient.id}
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
@@ -2580,7 +2694,7 @@ export default function Patients() {
                       </span>
                       <div className="flex items-center gap-2">
                         <span className="text-[10px] font-sans text-slate-400 group-hover:text-phc-blue font-semibold">Open EHR →</span>
-                        <button
+                        <button hidden={p.id === linkedPatient.id}
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
@@ -2625,7 +2739,7 @@ export default function Patients() {
                   <tr
                     key={p.id}
                     onClick={() => setFullRecordPatient(p)}
-                    className="hover:bg-blue-50/40 cursor-pointer transition-colors"
+                    className={"hover:bg-blue-50/40 cursor-pointer transition-colors " + (p.riskBand === "RED" ? "bg-red-50/60" : "")}
                   >
                     <td className="px-5 py-3.5">
                       <div className="font-display font-bold text-slate-900">{p.name}</div>
@@ -2688,7 +2802,7 @@ export default function Patients() {
                         >
                           Open EHR →
                         </button>
-                        <button
+                        <button hidden={p.id === linkedPatient.id}
                           type="button"
                           onClick={(e) => { e.stopPropagation(); setPatientToDelete(p); }}
                           className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors cursor-pointer"
@@ -2711,6 +2825,7 @@ export default function Patients() {
         <FullPatientRecordModal
           key={fullRecordPatient.id}
           patient={fullRecordPatient}
+          liveSync={fullRecordPatient.id === linkedPatient.id ? sync : undefined}
           onClose={() => setFullRecordPatient(null)}
           onAddPrescription={handleAddPrescription}
           onAddVisit={handleAddVisit}
@@ -2740,10 +2855,12 @@ export default function Patients() {
               </div>
               <div className="flex-1">
                 <h3 className="text-base font-display font-bold text-slate-900">
-                  Delete Patient Record?
+                  {patientToDelete.id === linkedPatient.id ? "Delete local clinic entries?" : "Delete Patient Record?"}
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  This will permanently remove the patient from the PHC registry and EHR database.
+                  {patientToDelete.id === linkedPatient.id
+                    ? "This removes clinic encounters, prescriptions, labs and referrals saved in this browser. Firebase visits, reviews and the linked patient remain."
+                    : "This removes the patient from the PHC register."}
                 </p>
               </div>
             </div>

@@ -1,3 +1,5 @@
+import { TriageAlert } from "./components/TriageAlert";
+import { DashboardVisits, useVisitSync } from "@/components/DeviceSync";
 import { UiText } from "@/i18n/Locale";
 import { useState, useEffect } from "react";
 import { AnimatePresence, motion, MotionConfig } from "motion/react";
@@ -90,6 +92,8 @@ function AccountNotActive() {
 export default function App() {
   const { isAuthenticated, user } = useAuth();
   const [activeView, setActiveView] = useState<ViewType>("dashboard");
+  const sync = useVisitSync(true, Boolean(isAuthenticated && user));
+  const [requestedVisit, requestVisit] = useState<string>();
   const [showWelcome, setShowWelcome] = useState(true);
 
   const navigate = (view: ViewType) => setActiveView(view);
@@ -110,7 +114,7 @@ export default function App() {
 
     switch (activeView) {
       case "dashboard":           return <Dashboard onNavigate={navigate} />;
-      case "patients":            return <Patients />;
+      case "patients":            return <Patients sync={sync} requestedVisit={requestedVisit} onOpened={requestVisit} />;
       case "triage":              return <Triage />;
       case "referrals":           return <Referrals />;
       case "appointments":        return <Appointments />;
@@ -132,6 +136,10 @@ export default function App() {
     <MotionConfig reducedMotion="user">
       {/* Global modals / banners — sit outside the sheet so they span full viewport */}
       <GlobalSOSBanner onNavigate={navigate} />
+      <TriageAlert visits={sync.visits} status={sync.status} onOpen={id=>{
+        requestVisit(id);
+        navigate("patients");
+      }}/>
       {(user.role === "DOCTOR" || user.role === "ADMIN") && (
         <>
           <EmergencySOSModal onNavigate={navigate} />
@@ -162,6 +170,7 @@ export default function App() {
 
           {/* Page content — animated on route change */}
           <main className="flex-1 overflow-y-auto">
+                {activeView === "dashboard" && <DashboardVisits sync={sync} />}
             <AnimatePresence mode="wait">
               <motion.div
                 key={activeView}

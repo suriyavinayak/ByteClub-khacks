@@ -1,12 +1,8 @@
 import { UiText } from "@/i18n/Locale";
 import { useState, useEffect } from "react";
 import {
-  getStoredFirebaseConfig,
-  saveFirebaseConfigToStorage,
-  resetFirebaseConfigStorage,
   isRealFirebaseConfigured,
   testFirebaseConnection,
-  FirebaseConfigObject,
 } from "../services/firebase";
 import {
   Flame,
@@ -28,7 +24,6 @@ interface FirebaseStatusModalProps {
 }
 
 export default function FirebaseStatusModal({ isOpen, onClose }: FirebaseStatusModalProps) {
-  const [config, setConfig] = useState<FirebaseConfigObject>(getStoredFirebaseConfig());
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{
     success: boolean;
@@ -55,17 +50,6 @@ export default function FirebaseStatusModal({ isOpen, onClose }: FirebaseStatusM
     }
   };
 
-  const handleSave = (e: React.FormEvent) => {
-    e.preventDefault();
-    saveFirebaseConfigToStorage(config);
-  };
-
-  const handleReset = () => {
-    if (confirm("Reset Firebase credentials to defaults?")) {
-      resetFirebaseConfigStorage();
-    }
-  };
-
   if (!isOpen) return null;
 
   return (
@@ -79,7 +63,7 @@ export default function FirebaseStatusModal({ isOpen, onClose }: FirebaseStatusM
             </div>
             <div>
               <h3 className="font-display font-bold text-slate-900 text-base">
-                Firebase Firestore &amp; Storage Live Connection
+                Firestore connection
               </h3>
               <p className="text-xs text-slate-500 font-sans">
                 Real-time synchronization with ASHA Android Mobile App
@@ -126,7 +110,7 @@ export default function FirebaseStatusModal({ isOpen, onClose }: FirebaseStatusM
                 <div className="pt-2 mt-2 border-t border-emerald-200/60 grid grid-cols-3 gap-2 text-[11px] font-mono">
                   {Object.entries(testResult.collections).map(([col, count]) => (
                     <div key={col} className="bg-white/80 px-2 py-1 rounded border border-emerald-200">
-                      <b>{col}:</b> {count >= 0 ? `${count} docs` : "Accessible"}
+                      <b>{col}:</b> {count >= 0 ? `${count} docs` : "Read failed"}
                     </div>
                   ))}
                 </div>
@@ -169,122 +153,7 @@ export default function FirebaseStatusModal({ isOpen, onClose }: FirebaseStatusM
             </div>
           </div>
 
-          {/* Configuration Form */}
-          <form onSubmit={handleSave} className="space-y-3.5">
-            <div className="font-display font-bold text-slate-900 text-xs uppercase tracking-wider">
-              Firebase Web App Credentials
-            </div>
-
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div>
-                <label className="font-display font-semibold text-slate-700 block mb-1">
-                  API Key (<code className="font-mono">apiKey</code>)
-                </label>
-                <input
-                  type="text"
-                  value={config.apiKey}
-                  onChange={(e) => setConfig({ ...config, apiKey: e.target.value.trim() })}
-                  placeholder="Enter Firebase API Key..."
-                  className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:border-phc-blue outline-none font-mono text-xs"
-                  required
-                />
-              </div>
-
-              <div>
-                <label className="font-display font-semibold text-slate-700 block mb-1">
-                  Project ID (<code className="font-mono">projectId</code>)
-                </label>
-                <input
-                  type="text"
-                  value={config.projectId}
-                  onChange={(e) => setConfig({ ...config, projectId: e.target.value.trim() })}
-                  placeholder="karam-2026"
-                  className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:border-phc-blue outline-none font-mono text-xs"
-                  required
-                />
-              </div>
-
-              <div>
-                <label className="font-display font-semibold text-slate-700 block mb-1">
-                  Auth Domain (<code className="font-mono">authDomain</code>)
-                </label>
-                <input
-                  type="text"
-                  value={config.authDomain}
-                  onChange={(e) => setConfig({ ...config, authDomain: e.target.value.trim() })}
-                  placeholder="project-id.firebaseapp.com"
-                  className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:border-phc-blue outline-none font-mono text-xs"
-                />
-              </div>
-
-              <div>
-                <label className="font-display font-semibold text-slate-700 block mb-1">
-                  Storage Bucket (<code className="font-mono">storageBucket</code>)
-                </label>
-                <input
-                  type="text"
-                  value={config.storageBucket}
-                  onChange={(e) => setConfig({ ...config, storageBucket: e.target.value.trim() })}
-                  placeholder="project-id.firebasestorage.app"
-                  className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:border-phc-blue outline-none font-mono text-xs"
-                />
-              </div>
-
-              <div>
-                <label className="font-display font-semibold text-slate-700 block mb-1">
-                  Messaging Sender ID (<code className="font-mono">messagingSenderId</code>)
-                </label>
-                <input
-                  type="text"
-                  value={config.messagingSenderId}
-                  onChange={(e) => setConfig({ ...config, messagingSenderId: e.target.value.trim() })}
-                  placeholder="1029384756"
-                  className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:border-phc-blue outline-none font-mono text-xs"
-                />
-              </div>
-
-              <div>
-                <label className="font-display font-semibold text-slate-700 block mb-1">
-                  App ID (<code className="font-mono">appId</code>)
-                </label>
-                <input
-                  type="text"
-                  value={config.appId}
-                  onChange={(e) => setConfig({ ...config, appId: e.target.value.trim() })}
-                  placeholder="1:1029384756:web:abcdef"
-                  className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:border-phc-blue outline-none font-mono text-xs"
-                />
-              </div>
-            </div>
-
-            {/* Actions */}
-            <div className="flex items-center justify-between pt-3 border-t border-slate-200">
-              <button
-                type="button"
-                onClick={handleReset}
-                className="text-xs text-slate-500 hover:text-red-600 font-display underline cursor-pointer"
-              >
-                Reset to default
-              </button>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="px-4 py-2 text-xs font-display border border-slate-200 rounded-xl text-slate-700 hover:bg-slate-50 cursor-pointer"
-                >
-                  <UiText text={"Cancel"} />
-                </button>
-                <button
-                  type="submit"
-                  className="px-5 py-2 bg-phc-blue text-white rounded-xl text-xs font-display font-bold hover:bg-phc-blue-dark shadow-xs cursor-pointer flex items-center gap-1.5"
-                >
-                  <ShieldCheck size={14} />
-                  Save &amp; Connect Live
-                </button>
-              </div>
-            </div>
-          </form>
+          <p className="text-sm text-slate-600">To change projects, update .env.local using .env.example and restart or rebuild Karam Web.</p>
         </div>
       </div>
     </div>

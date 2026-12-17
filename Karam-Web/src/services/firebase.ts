@@ -13,11 +13,12 @@ import {
   Firestore,
   Unsubscribe,
   getDocs,
+  getDocsFromServer,
   limit,
 } from "firebase/firestore";
 import { getDatabase, Database } from "firebase/database";
 import { getStorage, FirebaseStorage } from "firebase/storage";
-import { firebaseConfig } from "../firebaseConfig";
+import { firebaseConfig, hasFirebaseConfig } from "../firebaseConfig";
 import { readFieldVisit, type FieldVisit } from "./fieldVisits";
 import { formatAbhaNumber } from "./abha";
 
@@ -34,25 +35,8 @@ export interface FirebaseConfigObject {
   measurementId?: string;
 }
 
-// Keep these helpers so FirebaseStatusModal / Header still compile,
-// but they always return the real hardcoded config.
-export function getStoredFirebaseConfig(): FirebaseConfigObject {
-  return firebaseConfig;
-}
-
-export function saveFirebaseConfigToStorage(_config: FirebaseConfigObject) {
-  // No-op: credentials are hardcoded.
-  window.location.reload();
-}
-
-export function resetFirebaseConfigStorage() {
-  // No-op: credentials are hardcoded.
-  window.location.reload();
-}
-
-// Always "configured" since we have real hardcoded creds.
 export function isRealFirebaseConfigured(): boolean {
-  return true;
+  return hasFirebaseConfig;
 }
 
 const activeConfig = firebaseConfig;
@@ -64,11 +48,13 @@ let storage: FirebaseStorage;
 let isFirebaseInitialized = false;
 
 try {
-  app = getApps().length > 0 ? getApp() : initializeApp(activeConfig);
-  db = getFirestore(app);
-  rtdb = getDatabase(app);
-  storage = getStorage(app);
-  isFirebaseInitialized = true;
+  if (hasFirebaseConfig) {
+    app = getApps().length > 0 ? getApp() : initializeApp(activeConfig);
+    db = getFirestore(app);
+    rtdb = getDatabase(app);
+    storage = getStorage(app);
+    isFirebaseInitialized = true;
+  }
 } catch (err) {
   console.warn("Firebase initialization warning (using local fallback layer if needed):", err);
 }
@@ -108,7 +94,7 @@ export async function testFirebaseConnection(): Promise<{
     return {
       success: false,
       projectId: activeConfig.projectId || "Not Configured",
-      message: "Placeholder credentials detected. Please paste your real Firebase API Key & Project ID.",
+      message: "Fill in the required Firebase settings in .env.local and restart the web app.",
     };
   }
 
@@ -118,13 +104,16 @@ export async function testFirebaseConnection(): Promise<{
 
     for (const colName of cols) {
       try {
-        const snap = await getDocs(query(collection(db, colName), limit(5)));
+        const snap = await getDocsFromServer(query(collection(db, colName), limit(5)));
         counts[colName] = snap.size;
       } catch (err: any) {
         counts[colName] = -1; // permission or missing
       }
     }
 
+    if (Object.values(counts).every(count => count < 0)) {
+      throw new Error("No Firestore reads succeeded. Check sign-in, rules and connectivity.");
+    }
     return {
       success: true,
       projectId: activeConfig.projectId,

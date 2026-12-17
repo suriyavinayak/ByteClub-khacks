@@ -22,3 +22,5 @@ logs/
 .vercel
 !.env.example
 .npm-cache/
+
+.env.local
