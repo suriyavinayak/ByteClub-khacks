@@ -24,6 +24,7 @@ choice = input("Select test: ").strip()
 
 payload = {
     "action": "create_appointment",
+    "request_id": "DEMO-APPT-001",
     "user_confirmed": True,
     "data": {
         "patient_id": "P001",
